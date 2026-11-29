@@ -15,6 +15,7 @@ if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
     print("❌ ERROR: Telegram Tokens missing!")
     sys.exit(1)
 
+# OKX API Base URL
 BASE_URL = "https://www.okx.com/api/v5"
 STATE_FILE = "sweep_state.json"
 
@@ -41,15 +42,19 @@ def save_state(state):
     except: pass
 
 def get_klines(sym):
+    # 15m candles, limit 250 taaki 200 EMA aaram se calculate ho sake
     try: 
         res = requests.get(f"{BASE_URL}/market/candles?instId={sym}&bar=15m&limit=250", timeout=10).json()
         data = res.get('data', [])
         if not data: return None
         
+        # OKX data newest first hota hai, isliye hum isko reverse karenge (oldest first)
         data.reverse()
+        
         df = pd.DataFrame(data, columns=['ts', 'open', 'high', 'low', 'close', 'vol', 'volCcy', 'volCcyQuote', 'confirm'])
         for col in ['open', 'high', 'low', 'close', 'vol']:
             df[col] = df[col].astype(float)
+            
         return df
     except Exception as e: 
         return None
@@ -61,9 +66,8 @@ def scan_market():
         data = response.json().get('data', [])
         usdt_pairs = [t for t in data if t['instId'].endswith('-USDT-SWAP')]
         
-        # Volume ke hisaab se sort karo (Good Coins filter)
+        # Volume ke hisaab se sort karo
         usdt_pairs.sort(key=lambda x: float(x.get('volCcy24h', 0)), reverse=True)
-        # TOP 300 COINS SELECT KARO
         coins = [t['instId'] for t in usdt_pairs[:300]]
     except Exception as e:
         print(f"❌ Network Error: {e}")
@@ -73,7 +77,7 @@ def scan_market():
     current_time = time.time()
     alerts_found = 0
 
-    print(f"🔍 Scanning {len(coins)} coins...")
+    print(f"🔍 Scanning {len(coins)} coins for Rule #19 Strict Setup...")
 
     for sym in coins:
         # Cooldown: Agar 1 ghante me alert ja chuka hai toh skip karo
@@ -85,16 +89,18 @@ def scan_market():
             continue
 
         # --- INDICATORS CALCULATION ---
+        # 1. EMA 200
         df['ema200'] = df['close'].ewm(span=200, adjust=False).mean()
+        
+        # 2. SMA Volume 20
         df['sma_vol'] = df['vol'].rolling(window=20).mean()
         
-        df['tr'] = df['high'] - df['low']
-        df['atr'] = df['tr'].rolling(window=14).mean()
-        
-        df['high50'] = df['high'].rolling(window=50).max().shift(1)
+        # 3. Past 50 Highs and Lows (Shift 1 taaki current candle exclude ho jaye)
+        df['high50'] = df['high'].rolling(window=50).max().shift(1) 
         df['low50'] = df['low'].rolling(window=50).min().shift(1)
 
-        candle = df.iloc[-2] # Closed candle
+        # Current closed candle (index -2, kyunki -1 live chal rahi hai)
+        candle = df.iloc[-2]
         
         close = candle['close']
         high = candle['high']
@@ -102,27 +108,22 @@ def scan_market():
         vol = candle['vol']
         ema200 = candle['ema200']
         sma_vol = candle['sma_vol']
-        atr = candle['atr']
         high50 = candle['high50']
         low50 = candle['low50']
 
-        vol_cond = vol > (sma_vol * 4.0)
-        atr_cond = (atr / close) > 0.005
+        # --- STRICT STRATEGY CONDITIONS (Rule #19) ---
+        # 1. Volume > 3.5x Average
+        vol_cond = vol > (sma_vol * 3.5)
+        
+        # 2. Wick > 0.5% (1.005 / 0.995)
+        short_cond = (high > high50 * 1.005) and (close < high50) and (close < ema200)
+        long_cond = (low < low50 * 0.995) and (close > low50) and (close > ema200)
 
-        body = abs(close - candle['open'])
-        upper_wick = high - max(close, candle['open'])
-        lower_wick = min(close, candle['open']) - low
-        wick_cond_short = upper_wick > body
-        wick_cond_long = lower_wick > body
-
-        short_cond = (high > high50 * 1.005) and (close < high50) and (close < ema200) and wick_cond_short
-        long_cond = (low < low50 * 0.995) and (close > low50) and (close > ema200) and wick_cond_long
-
-        if vol_cond and atr_cond:
+        if vol_cond:
             clean_sym = sym.replace("-USDT-SWAP", "USDT")
             
             if short_cond:
-                msg = f"🚨 *STRONG SHORT SETUP* 🚨\n\n*Coin:* {clean_sym}\n*Price:* {close}\n*Volume:* {vol/sma_vol:.1f}x Average\n*Trend:* Below EMA 200\n*Wick High:* {high}\n\n_Check chart for entry!_"
+                msg = f"🚨 *RULE #19: HIGH SWEEP (SHORT)* 🚨\n\n*Coin:* {clean_sym}\n*Price:* {close}\n*Volume:* {vol/sma_vol:.1f}x Average\n*Trend:* Below EMA 200\n*Wick High:* {high}\n\n_Check chart for entry!_"
                 send_telegram(msg)
                 print(f"✅ Alert: {clean_sym} (SHORT)")
                 state[sym] = current_time
@@ -130,18 +131,18 @@ def scan_market():
                 time.sleep(1) 
                 
             elif long_cond:
-                msg = f"🚨 *STRONG LONG SETUP* 🚨\n\n*Coin:* {clean_sym}\n*Price:* {close}\n*Volume:* {vol/sma_vol:.1f}x Average\n*Trend:* Above EMA 200\n*Wick Low:* {low}\n\n_Check chart for entry!_"
+                msg = f"🚨 *RULE #19: LOW SWEEP (LONG)* 🚨\n\n*Coin:* {clean_sym}\n*Price:* {close}\n*Volume:* {vol/sma_vol:.1f}x Average\n*Trend:* Above EMA 200\n*Wick Low:* {low}\n\n_Check chart for entry!_"
                 send_telegram(msg)
                 print(f"✅ Alert: {clean_sym} (LONG)")
                 state[sym] = current_time
                 alerts_found += 1
                 time.sleep(1)
 
-        time.sleep(0.1) # API limit protection
+        time.sleep(0.2)
 
     save_state(state)
     print(f"✅ Scan complete. Total alerts: {alerts_found}")
 
 if __name__ == "__main__":
-    send_telegram("✅ GitHub Bot Started: Scanning Top 300 Coins on OKX...")
+    send_telegram("✅ GitHub Bot Started: Scanning Top 300 Coins on OKX (Rule #19)...")
     scan_market()
