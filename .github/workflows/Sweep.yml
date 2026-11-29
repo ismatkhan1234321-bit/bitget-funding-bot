@@ -1,10 +1,11 @@
-name: Liquidity Sweep Alert Bot
+name: Rule 19 Sweep Bot
 
 on:
   schedule:
-    - cron: '*/15 * * * *' 
-  workflow_dispatch:
+    - cron: '*/15 * * * *' # Har 15 minute me chalega
+  workflow_dispatch: # Manual run ke liye
 
+# State file save karne ke liye write permission zaroori hai
 permissions:
   contents: write
 
@@ -26,7 +27,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python sweep_bot.py  # <--- YAHAN SWEEP_BOT.PY HONA CHAHIYE
+        run: python sweep_bot.py
         
       - name: Commit state file
         run: |
