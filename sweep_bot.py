@@ -1,7 +1,7 @@
-# sweep_bot.py - FINAL PROPER CODE - RULE 26 STRONG
+# sweep_bot.py - FINAL PROPER CODE - RULE 26 STRONG - BYBIT VERSION
+# BYBIT KYUN? KYUNKE BINANCE NE GITHUB (USA) KO BLOCK KIYA HUA HAI
 # FUNDING + LIQUIDITY SWEEP + BREAKOUT + VOLUME RANKING
 # 400+ COINS SCAN -> TOP 3 TRADE ONLY
-# GITHUB ACTIONS HAR 5 MINUTE ME CHALAYEGA
 
 import os
 import json
@@ -9,17 +9,16 @@ import time
 import requests
 from datetime import date
 
-BINANCE_BASE = "https://fapi.binance.com"
+BYBIT_BASE = "https://api.bybit.com"
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
-# GitHub Secrets se aayega
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
-# --- SETTINGS - ISKO MAT CHERNA ---
-TIMEFRAME = "15m"
+# --- SETTINGS ---
+TIMEFRAME = "15"  # Bybit me 15m ko "15" kehte hain
 MIN_24H_VOLUME = 20000000  # 2 Crore Dollar
-VOLUME_MULTIPLIER = 5.0     # Volume 5x
+VOLUME_MULTIPLIER = 5.0
 FUNDING_LONG_MIN = -0.002
 FUNDING_LONG_MAX = -0.0003
 FUNDING_SHORT_MIN = 0.0003
@@ -27,7 +26,6 @@ FUNDING_SHORT_MAX = 0.002
 MAX_TRADES_PER_DAY = 3
 STATE_FILE = "sweep_state.json"
 
-# --- STATE ---
 def load_state():
     try:
         with open(STATE_FILE, "r") as f:
@@ -44,7 +42,6 @@ def save_state(state):
     with open(STATE_FILE, "w") as f:
         json.dump(state, f, indent=2)
 
-# --- TELEGRAM ---
 def send_telegram(msg):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         print("TELEGRAM TOKEN NAHI MILA")
@@ -57,74 +54,69 @@ def send_telegram(msg):
     except Exception as e:
         print(f"Telegram Error: {e}")
 
-# --- 1. 400+ COINS LENA - FIXED WALA ---
+# --- 1. BYBIT SE 400+ COINS + VOLUME + FUNDING EK SAATH ---
 def get_all_coins():
-    urls = [
-        "https://fapi.binance.com/fapi/v1/ticker/24hr",
-        "https://fapi.binance.us/fapi/v1/ticker/24hr",
-        "https://api.binance.com/api/v3/ticker/24hr"
-    ]
-    for url in urls:
-        try:
-            res = requests.get(url, headers=HEADERS, timeout=30)
-            data = res.json()
-            # Agar Binance ne error bheja (dict aaya) to agla URL try karo
-            if isinstance(data, dict):
-                print(f"Binance Error is URL pe: {url} -> {data}")
-                continue
-            if not isinstance(data, list):
-                print(f"Galat data aaya is URL se: {url}")
-                continue
-            coins = []
-            for d in data:
-                sym = d.get('symbol', '')
-                if not sym.endswith('USDT'):
-                    continue
-                if sym in ['USDCUSDT', 'FDUSDUSDT', 'USDPUSDT', 'TUSDUSDT', 'EURUSDT']:
-                    continue
-                try:
-                    vol_24h = float(d.get('quoteVolume', 0))
-                except:
-                    continue
-                if vol_24h < MIN_24H_VOLUME:
-                    continue
-                coins.append({"symbol": sym, "vol_24h": vol_24h})
-            coins.sort(key=lambda x: x['vol_24h'], reverse=True)
-            print(f"TOTAL COINS CHECK KIYE: {len(data)} | VOLUME FILTER KE BAAD BACHE: {len(coins)}")
-            return coins
-        except Exception as e:
-            print(f"URL Fail: {url} -> {e}")
-            continue
-    print("Teeno URL fail ho gaye")
-    return []
-
-# --- 2. FUNDING RATE ---
-def get_funding(symbol):
     try:
-        res = requests.get(f"{BINANCE_BASE}/fapi/v1/premiumIndex", params={"symbol": symbol}, headers=HEADERS, timeout=10)
+        # Bybit ka ticker ek hi call me Volume + Funding dono de deta hai
+        res = requests.get(f"{BYBIT_BASE}/v5/market/tickers", params={"category": "linear"}, headers=HEADERS, timeout=30)
         j = res.json()
-        if isinstance(j, dict):
-            return float(j.get('lastFundingRate', 0))
-        return 0
-    except:
-        return 0
+        if j.get("retCode") != 0:
+            print(f"Bybit Ticker Error: {j}")
+            return []
+        data = j.get("result", {}).get("list", [])
+        coins = []
+        for d in data:
+            sym = d.get('symbol', '')
+            if not sym.endswith('USDT'):
+                continue
+            if sym in ['USDCUSDT', 'USDEUSDT', 'EURUSDT']:
+                continue
+            try:
+                vol_24h = float(d.get('turnover24h', 0))
+                funding = float(d.get('fundingRate', 0))
+            except:
+                continue
+            if vol_24h < MIN_24H_VOLUME:
+                continue
+            coins.append({"symbol": sym, "vol_24h": vol_24h, "funding": funding})
+        coins.sort(key=lambda x: x['vol_24h'], reverse=True)
+        print(f"TOTAL COINS CHECK KIYE: {len(data)} | VOLUME FILTER KE BAAD BACHE: {len(coins)}")
+        return coins
+    except Exception as e:
+        print(f"Bybit Coins Error: {e}")
+        return []
 
-# --- 3. KLINES ---
+# --- 2. BYBIT SE KLINES ---
 def get_klines(symbol):
     try:
-        res = requests.get(f"{BINANCE_BASE}/fapi/v1/klines", params={"symbol": symbol, "interval": TIMEFRAME, "limit": 50}, headers=HEADERS, timeout=10)
-        k = res.json()
-        if not isinstance(k, list):
+        res = requests.get(f"{BYBIT_BASE}/v5/market/kline", params={"category": "linear", "symbol": symbol, "interval": TIMEFRAME, "limit": 50}, headers=HEADERS, timeout=10)
+        j = res.json()
+        if j.get("retCode") != 0:
             return []
+        k = j.get("result", {}).get("list", [])
+        # Bybit nayi candle pehle deta hai, isliye ulta karna parega
+        k = k[::-1]
         candles = []
         for c in k:
+            # [start, open, high, low, close, volume, turnover]
             candles.append({"open": float(c[1]), "high": float(c[2]), "low": float(c[3]), "close": float(c[4]), "volume": float(c[5])})
         return candles
     except:
         return []
 
-# --- 4. SIGNAL CHECK ---
-def check_signal(symbol, vol_24h):
+# --- 3. SIGNAL CHECK - FUNDING PEHLE SE HI AAYA HUA HAI ---
+def check_signal(coin):
+    symbol = coin['symbol']
+    funding = coin['funding']
+    vol_24h = coin['vol_24h']
+
+    # Pehle Funding check karo - Agar funding fit nahi to kline mangwane ki zaroorat hi nahi
+    # Isse bot tez chalega
+    is_funding_long = FUNDING_LONG_MIN < funding < FUNDING_LONG_MAX
+    is_funding_short = FUNDING_SHORT_MIN < funding < FUNDING_SHORT_MAX
+    if not is_funding_long and not is_funding_short:
+        return None
+
     candles = get_klines(symbol)
     if len(candles) < 25:
         return None
@@ -136,26 +128,24 @@ def check_signal(symbol, vol_24h):
     vol_x = last['volume'] / avg_vol
     if vol_x < VOLUME_MULTIPLIER:
         return None
-    funding = get_funding(symbol)
 
     # LONG - Sweep Low + Breakout High + Funding Negative
-    if last['low'] < prev['low'] and last['close'] > prev['high'] and FUNDING_LONG_MIN < funding < FUNDING_LONG_MAX:
+    if is_funding_long and last['low'] < prev['low'] and last['close'] > prev['high']:
         risk = last['close'] - last['low']
         if risk <= 0:
             return None
         return {"symbol": symbol, "side": "LONG", "entry": last['close'], "sl": last['low'] * 0.999, "tp1": last['close'] + risk * 1.5, "tp2": last['close'] + risk * 3, "funding": funding, "vol_x": round(vol_x, 2), "vol_24h": vol_24h, "score": vol_x * abs(funding) * 10000}
 
     # SHORT - Sweep High + Breakdown Low + Funding Positive
-    if last['high'] > prev['high'] and last['close'] < prev['low'] and FUNDING_SHORT_MIN < funding < FUNDING_SHORT_MAX:
+    if is_funding_short and last['high'] > prev['high'] and last['close'] < prev['low']:
         risk = last['high'] - last['close']
         if risk <= 0:
             return None
         return {"symbol": symbol, "side": "SHORT", "entry": last['close'], "sl": last['high'] * 1.001, "tp1": last['close'] - risk * 1.5, "tp2": last['close'] - risk * 3, "funding": funding, "vol_x": round(vol_x, 2), "vol_24h": vol_24h, "score": vol_x * abs(funding) * 10000}
     return None
 
-# --- MAIN ---
 def main():
-    print("=== BOT START - RULE 26 STRONG ===")
+    print("=== BOT START - RULE 26 STRONG - BYBIT ===")
     state = load_state()
     print(f"Aaj ki date: {state['date']} | Ab tak trade: {state['trades_today']}")
     if state["trades_today"] >= MAX_TRADES_PER_DAY:
@@ -166,7 +156,7 @@ def main():
     for c in coins:
         if c['symbol'] in state.get("traded_coins", []):
             continue
-        sig = check_signal(c['symbol'], c['vol_24h'])
+        sig = check_signal(c)
         if sig:
             signals.append(sig)
             print(f"SIGNAL MILA: {sig['symbol']} {sig['side']} Vol {sig['vol_x']}x Funding {sig['funding']}")
@@ -178,7 +168,7 @@ def main():
         if state["trades_today"] >= MAX_TRADES_PER_DAY:
             break
         msg = (
-            f"🔥 <b>#26 ALERT - TOP TRADE</b>\n\n"
+            f"🔥 <b>#26 ALERT - TOP TRADE - BYBIT</b>\n\n"
             f"Coin: <b>{sig['symbol']}</b>\n"
             f"Side: <b>{sig['side']}</b>\n"
             f"Entry: <b>{sig['entry']}</b>\n"
@@ -188,6 +178,7 @@ def main():
             f"Funding: {sig['funding']}\n"
             f"Volume: {sig['vol_x']}x Spike\n"
             f"24h Volume: ${sig['vol_24h']/1000000:.1f}M\n\n"
+            f"Exchange: Bybit Perpetual\n"
             f"Risk: Capital ka 2% se zyada mat lagana!"
         )
         send_telegram(msg)
