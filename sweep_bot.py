@@ -1,6 +1,7 @@
-# sweep_bot.py - FINAL CODE - RULE 26 STRONG
+# sweep_bot.py - FINAL PROPER CODE - RULE 26 STRONG
 # FUNDING + LIQUIDITY SWEEP + BREAKOUT + VOLUME RANKING
 # 400+ COINS SCAN -> TOP 3 TRADE ONLY
+# GITHUB ACTIONS HAR 5 MINUTE ME CHALAYEGA
 
 import os
 import json
@@ -9,12 +10,13 @@ import requests
 from datetime import date
 
 BINANCE_BASE = "https://fapi.binance.com"
+HEADERS = {"User-Agent": "Mozilla/5.0"}
 
-# GitHub Secrets se aayega - Naam bilkul workflow se match kiya hai
+# GitHub Secrets se aayega
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
-# --- SETTINGS ---
+# --- SETTINGS - ISKO MAT CHERNA ---
 TIMEFRAME = "15m"
 MIN_24H_VOLUME = 20000000  # 2 Crore Dollar
 VOLUME_MULTIPLIER = 5.0     # Volume 5x
@@ -25,6 +27,7 @@ FUNDING_SHORT_MAX = 0.002
 MAX_TRADES_PER_DAY = 3
 STATE_FILE = "sweep_state.json"
 
+# --- STATE ---
 def load_state():
     try:
         with open(STATE_FILE, "r") as f:
@@ -41,9 +44,10 @@ def save_state(state):
     with open(STATE_FILE, "w") as f:
         json.dump(state, f, indent=2)
 
+# --- TELEGRAM ---
 def send_telegram(msg):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        print("TELEGRAM TOKEN NAHI MILA - Sirf print kar raha hun")
+        print("TELEGRAM TOKEN NAHI MILA")
         print(msg)
         return
     try:
@@ -53,43 +57,65 @@ def send_telegram(msg):
     except Exception as e:
         print(f"Telegram Error: {e}")
 
+# --- 1. 400+ COINS LENA - FIXED WALA ---
 def get_all_coins():
-    try:
-        res = requests.get(f"{BINANCE_BASE}/fapi/v1/ticker/24hr", timeout=30)
-        data = res.json()
-        coins = []
-        for d in data:
-            sym = d['symbol']
-            if not sym.endswith('USDT'):
+    urls = [
+        "https://fapi.binance.com/fapi/v1/ticker/24hr",
+        "https://fapi.binance.us/fapi/v1/ticker/24hr",
+        "https://api.binance.com/api/v3/ticker/24hr"
+    ]
+    for url in urls:
+        try:
+            res = requests.get(url, headers=HEADERS, timeout=30)
+            data = res.json()
+            # Agar Binance ne error bheja (dict aaya) to agla URL try karo
+            if isinstance(data, dict):
+                print(f"Binance Error is URL pe: {url} -> {data}")
                 continue
-            if sym in ['USDCUSDT', 'FDUSDUSDT', 'USDPUSDT', 'TUSDUSDT', 'EURUSDT']:
+            if not isinstance(data, list):
+                print(f"Galat data aaya is URL se: {url}")
                 continue
-            try:
-                vol_24h = float(d['quoteVolume'])
-            except:
-                continue
-            if vol_24h < MIN_24H_VOLUME:
-                continue
-            coins.append({"symbol": sym, "vol_24h": vol_24h})
-        coins.sort(key=lambda x: x['vol_24h'], reverse=True)
-        print(f"TOTAL COINS CHECK KIYE: {len(data)} | VOLUME FILTER KE BAAD BACHE: {len(coins)}")
-        return coins
-    except Exception as e:
-        print(f"Coins Error: {e}")
-        return []
+            coins = []
+            for d in data:
+                sym = d.get('symbol', '')
+                if not sym.endswith('USDT'):
+                    continue
+                if sym in ['USDCUSDT', 'FDUSDUSDT', 'USDPUSDT', 'TUSDUSDT', 'EURUSDT']:
+                    continue
+                try:
+                    vol_24h = float(d.get('quoteVolume', 0))
+                except:
+                    continue
+                if vol_24h < MIN_24H_VOLUME:
+                    continue
+                coins.append({"symbol": sym, "vol_24h": vol_24h})
+            coins.sort(key=lambda x: x['vol_24h'], reverse=True)
+            print(f"TOTAL COINS CHECK KIYE: {len(data)} | VOLUME FILTER KE BAAD BACHE: {len(coins)}")
+            return coins
+        except Exception as e:
+            print(f"URL Fail: {url} -> {e}")
+            continue
+    print("Teeno URL fail ho gaye")
+    return []
 
+# --- 2. FUNDING RATE ---
 def get_funding(symbol):
     try:
-        res = requests.get(f"{BINANCE_BASE}/fapi/v1/premiumIndex", params={"symbol": symbol}, timeout=10)
+        res = requests.get(f"{BINANCE_BASE}/fapi/v1/premiumIndex", params={"symbol": symbol}, headers=HEADERS, timeout=10)
         j = res.json()
-        return float(j.get('lastFundingRate', 0))
+        if isinstance(j, dict):
+            return float(j.get('lastFundingRate', 0))
+        return 0
     except:
         return 0
 
+# --- 3. KLINES ---
 def get_klines(symbol):
     try:
-        res = requests.get(f"{BINANCE_BASE}/fapi/v1/klines", params={"symbol": symbol, "interval": TIMEFRAME, "limit": 50}, timeout=10)
+        res = requests.get(f"{BINANCE_BASE}/fapi/v1/klines", params={"symbol": symbol, "interval": TIMEFRAME, "limit": 50}, headers=HEADERS, timeout=10)
         k = res.json()
+        if not isinstance(k, list):
+            return []
         candles = []
         for c in k:
             candles.append({"open": float(c[1]), "high": float(c[2]), "low": float(c[3]), "close": float(c[4]), "volume": float(c[5])})
@@ -97,6 +123,7 @@ def get_klines(symbol):
     except:
         return []
 
+# --- 4. SIGNAL CHECK ---
 def check_signal(symbol, vol_24h):
     candles = get_klines(symbol)
     if len(candles) < 25:
@@ -126,15 +153,14 @@ def check_signal(symbol, vol_24h):
         return {"symbol": symbol, "side": "SHORT", "entry": last['close'], "sl": last['high'] * 1.001, "tp1": last['close'] - risk * 1.5, "tp2": last['close'] - risk * 3, "funding": funding, "vol_x": round(vol_x, 2), "vol_24h": vol_24h, "score": vol_x * abs(funding) * 10000}
     return None
 
+# --- MAIN ---
 def main():
     print("=== BOT START - RULE 26 STRONG ===")
     state = load_state()
     print(f"Aaj ki date: {state['date']} | Ab tak trade: {state['trades_today']}")
-
     if state["trades_today"] >= MAX_TRADES_PER_DAY:
         print("Aaj ki 3 trade poori ho gayi. Bot so raha hai.")
         return
-
     coins = get_all_coins()
     signals = []
     for c in coins:
@@ -144,13 +170,10 @@ def main():
         if sig:
             signals.append(sig)
             print(f"SIGNAL MILA: {sig['symbol']} {sig['side']} Vol {sig['vol_x']}x Funding {sig['funding']}")
-        # Binance ko zyada load na do
         time.sleep(0.05)
-
     signals.sort(key=lambda x: x['score'], reverse=True)
     top_signals = signals[:3]
     print(f"Total Signals: {len(signals)} | Top 3 bhej raha hun: {len(top_signals)}")
-
     for sig in top_signals:
         if state["trades_today"] >= MAX_TRADES_PER_DAY:
             break
@@ -172,9 +195,8 @@ def main():
         state["traded_coins"].append(sig['symbol'])
         save_state(state)
         print(f"Alert bheja: {sig['symbol']}")
-
     if len(top_signals) == 0:
-        print("Is 15 minute me koi pakka signal nahi mila. Agle round me phir check karenge.")
+        print("Is round me koi pakka signal nahi mila. Agle round me phir check karenge.")
     save_state(state)
     print("=== BOT KHATAM - ROUND POORA ===")
 
