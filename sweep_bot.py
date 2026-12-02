@@ -1,148 +1,214 @@
-import requests
-import time
+# sweep_bot.py - JAAN KA FINAL BOT
+# STRATEGY #26 - FUNDING + LIQUIDITY SWEEP + VOLUME RANKING
+# 400+ COINS SCAN -> TOP 3 TRADE ONLY
+
 import os
 import json
-import sys
-import pandas as pd
+import time
+import requests
+from datetime import datetime, date
 
-# ==========================================
-# 1. TELEGRAM SECRETS (GitHub Actions se aayenge)
-# ==========================================
-TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN')
-TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID')
+# --- CONFIG - REPLIT SECRETS SE AAYEGA ---
+BINANCE_BASE = "https://fapi.binance.com"
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
-if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-    print("❌ ERROR: Telegram Tokens missing!")
-    sys.exit(1)
-
-# OKX API Base URL
-BASE_URL = "https://www.okx.com/api/v5"
+# --- STRATEGY SETTING - STRONG WALI ---
+TIMEFRAME = "15m"
+MIN_24H_VOLUME = 20000000  # 2 Crore Dollar se kam wale coin ko chor do - 400 me se 150 bachenge
+VOLUME_MULTIPLIER = 5.0    # Volume 5x se zyada hona chahiye
+FUNDING_LONG_MIN = -0.002
+FUNDING_LONG_MAX = -0.0003  # Funding is se zyada negative honi chahiye
+FUNDING_SHORT_MIN = 0.0003
+FUNDING_SHORT_MAX = 0.002
+MAX_TRADES_PER_DAY = 3
 STATE_FILE = "sweep_state.json"
 
-def send_telegram(msg):
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "Markdown"}
+# --- STATE LOAD KARNA - TUMHARI FILE sweep_state.json ---
+def load_state():
     try:
-        requests.post(url, json=payload, timeout=10)
+        with open(STATE_FILE, "r") as f:
+            s = json.load(f)
+        # Agar naya din hai to reset kar do
+        if s.get("date") != str(date.today()):
+            return {"date": str(date.today()), "trades_today": 0, "traded_coins": []}
+        return s
+    except:
+        return {"date": str(date.today()), "trades_today": 0, "traded_coins": []}
+
+def save_state(state):
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=2)
+
+# --- TELEGRAM ALERT ---
+def send_telegram(msg):
+    if not TELEGRAM_TOKEN:
+        print(msg)
+        return
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "HTML"}, timeout=10)
     except Exception as e:
         print(f"Telegram Error: {e}")
 
-def load_state():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r") as f:
-                return json.load(f)
-        except: pass
-    return {}
-
-def save_state(state):
+# --- 1. 400+ COINS LENA + VOLUME SE FILTER ---
+def get_all_coins():
     try:
-        with open(STATE_FILE, "w") as f:
-            json.dump(state, f)
-    except: pass
+        # 24h Ticker se saare USDT wale coin + unka volume
+        res = requests.get(f"{BINANCE_BASE}/fapi/v1/ticker/24hr", timeout=20)
+        data = res.json()
+        coins = []
+        for d in data:
+            sym = d['symbol']
+            if not sym.endswith('USDT'):
+                continue
+            if sym in ['USDCUSDT', 'FDUSDUSDT', 'USDPUSDT', 'TUSDUSDT']:
+                continue
+            vol_24h = float(d['quoteVolume'])
+            # 2 Crore se kam wale ko chor do
+            if vol_24h < MIN_24H_VOLUME:
+                continue
+            coins.append({"symbol": sym, "vol_24h": vol_24h, "price": float(d['lastPrice'])})
+        # Volume ke hisab se sort karo - Sab se bara coin pehle
+        coins.sort(key=lambda x: x['vol_24h'], reverse=True)
+        print(f"400+ me se {len(coins)} coin bache Volume filter ke baad")
+        return coins
+    except Exception as e:
+        print(f"Coins Error: {e}")
+        return []
 
-def get_klines(sym):
-    # 15m candles, limit 250 taaki 200 EMA aaram se calculate ho sake
-    try: 
-        res = requests.get(f"{BASE_URL}/market/candles?instId={sym}&bar=15m&limit=250", timeout=10).json()
-        data = res.get('data', [])
-        if not data: return None
-        
-        # OKX data newest first hota hai, isliye hum isko reverse karenge (oldest first)
-        data.reverse()
-        
-        df = pd.DataFrame(data, columns=['ts', 'open', 'high', 'low', 'close', 'vol', 'volCcy', 'volCcyQuote', 'confirm'])
-        for col in ['open', 'high', 'low', 'close', 'vol']:
-            df[col] = df[col].astype(float)
-            
-        return df
-    except Exception as e: 
+# --- 2. FUNDING RATE LENA ---
+def get_funding(symbol):
+    try:
+        res = requests.get(f"{BINANCE_BASE}/fapi/v1/premiumIndex", params={"symbol": symbol}, timeout=10)
+        return float(res.json().get('lastFundingRate', 0))
+    except:
+        return 0
+
+# --- 3. KLINES LENA ---
+def get_klines(symbol):
+    try:
+        res = requests.get(f"{BINANCE_BASE}/fapi/v1/klines", params={"symbol": symbol, "interval": TIMEFRAME, "limit": 50}, timeout=10)
+        k = res.json()
+        # [open_time, open, high, low, close, volume]
+        candles = []
+        for c in k:
+            candles.append({"open": float(c[1]), "high": float(c[2]), "low": float(c[3]), "close": float(c[4]), "volume": float(c[5])})
+        return candles
+    except:
+        return []
+
+# --- 4. SIGNAL CHECK - FUNDING + SWEEP + BREAKOUT + VOLUME ---
+def check_signal(symbol, vol_24h):
+    candles = get_klines(symbol)
+    if len(candles) < 25:
         return None
 
-def scan_market():
-    print("📥 Fetching Top 300 Coins from OKX...")
-    try:
-        response = requests.get(f"{BASE_URL}/market/tickers?instType=SWAP", timeout=15)
-        data = response.json().get('data', [])
-        usdt_pairs = [t for t in data if t['instId'].endswith('-USDT-SWAP')]
-        
-        # Volume ke hisaab se sort karo
-        usdt_pairs.sort(key=lambda x: float(x.get('volCcy24h', 0)), reverse=True)
-        coins = [t['instId'] for t in usdt_pairs[:300]]
-    except Exception as e:
-        print(f"❌ Network Error: {e}")
-        return
+    last = candles[-1]
+    prev = candles[-2]
 
-    state = load_state()
-    current_time = time.time()
-    alerts_found = 0
+    # Volume Average - Pichli 20 candle ka
+    avg_vol = sum(c['volume'] for c in candles[-21:-1]) / 20
+    if avg_vol == 0:
+        return None
+    vol_x = last['volume'] / avg_vol
 
-    print(f"🔍 Scanning {len(coins)} coins for Rule #19 Strict Setup...")
+    # Volume 5x se kam hai to chor do
+    if vol_x < VOLUME_MULTIPLIER:
+        return None
 
-    for sym in coins:
-        # Cooldown: Agar 1 ghante me alert ja chuka hai toh skip karo
-        if sym in state and current_time - state[sym] < 3600:
+    funding = get_funding(symbol)
+
+    # --- LONG: Sweep Low + Breakout High + Funding Negative ---
+    # Sweep: Low ne pichla Low tora
+    # Breakout: Close ne pichla High tora
+    is_sweep_low = last['low'] < prev['low']
+    is_breakout = last['close'] > prev['high']
+    is_funding_long = FUNDING_LONG_MIN < funding < FUNDING_LONG_MAX
+
+    if is_sweep_low and is_breakout and is_funding_long:
+        risk = last['close'] - last['low']
+        if risk <= 0:
+            return None
+        return {
+            "symbol": symbol, "side": "LONG", "entry": last['close'],
+            "sl": last['low'] * 0.999, "tp1": last['close'] + risk * 1.5,
+            "tp2": last['close'] + risk * 3, "funding": funding,
+            "vol_x": round(vol_x, 2), "vol_24h": vol_24h, "score": vol_x * abs(funding) * 10000
+        }
+
+    # --- SHORT: Sweep High + Breakdown Low + Funding Positive ---
+    is_sweep_high = last['high'] > prev['high']
+    is_breakdown = last['close'] < prev['low']
+    is_funding_short = FUNDING_SHORT_MIN < funding < FUNDING_SHORT_MAX
+
+    if is_sweep_high and is_breakdown and is_funding_short:
+        risk = last['high'] - last['close']
+        if risk <= 0:
+            return None
+        return {
+            "symbol": symbol, "side": "SHORT", "entry": last['close'],
+            "sl": last['high'] * 1.001, "tp1": last['close'] - risk * 1.5,
+            "tp2": last['close'] - risk * 3, "funding": funding,
+            "vol_x": round(vol_x, 2), "vol_24h": vol_24h, "score": vol_x * abs(funding) * 10000
+        }
+
+    return None
+
+# --- MAIN LOOP ---
+def main():
+    print("JAAN KA BOT START - #26 STRONG - 400+ COINS SCAN")
+    send_telegram("✅ <b>Bot Start Ho Gaya JAAN</b>\nStrategy: Funding + Sweep + Volume 5x\nCoins: 400+ Scan | Sirf Top 3 Trade")
+
+    while True:
+        state = load_state()
+        if state["trades_today"] >= MAX_TRADES_PER_DAY:
+            print(f"Aaj ki 3 trade poori. Soya hua hun. Date: {state['date']}")
+            time.sleep(3600)  # 1 ghanta so jao
             continue
 
-        df = get_klines(sym)
-        if df is None or len(df) < 200: 
-            continue
+        coins = get_all_coins()
+        signals = []
 
-        # --- INDICATORS CALCULATION ---
-        # 1. EMA 200
-        df['ema200'] = df['close'].ewm(span=200, adjust=False).mean()
-        
-        # 2. SMA Volume 20
-        df['sma_vol'] = df['vol'].rolling(window=20).mean()
-        
-        # 3. Past 50 Highs and Lows (Shift 1 taaki current candle exclude ho jaye)
-        df['high50'] = df['high'].rolling(window=50).max().shift(1) 
-        df['low50'] = df['low'].rolling(window=50).min().shift(1)
+        for c in coins:
+            # Jo coin aaj pehle trade kar liya usko dobara mat lo
+            if c['symbol'] in state.get("traded_coins", []):
+                continue
+            sig = check_signal(c['symbol'], c['vol_24h'])
+            if sig:
+                signals.append(sig)
+                print(f"Signal Mila: {sig['symbol']} {sig['side']} Vol: {sig['vol_x']}x Funding: {sig['funding']}")
 
-        # Current closed candle (index -2, kyunki -1 live chal rahi hai)
-        candle = df.iloc[-2]
-        
-        close = candle['close']
-        high = candle['high']
-        low = candle['low']
-        vol = candle['vol']
-        ema200 = candle['ema200']
-        sma_vol = candle['sma_vol']
-        high50 = candle['high50']
-        low50 = candle['low50']
+        # --- TOP 3 RANKING - Score ke hisab se ---
+        # Score = Volume_X * Funding
+        # Jiska score zyada, wo behtareen trade hai
+        signals.sort(key=lambda x: x['score'], reverse=True)
+        top_signals = signals[:3]  # Sirf Top 3 lene hain
 
-        # --- STRICT STRATEGY CONDITIONS (Rule #19) ---
-        # 1. Volume > 3.5x Average
-        vol_cond = vol > (sma_vol * 3.5)
-        
-        # 2. Wick > 0.5% (1.005 / 0.995)
-        short_cond = (high > high50 * 1.005) and (close < high50) and (close < ema200)
-        long_cond = (low < low50 * 0.995) and (close > low50) and (close > ema200)
+        for sig in top_signals:
+            if state["trades_today"] >= MAX_TRADES_PER_DAY:
+                break
+            msg = (
+                f"🔥 <b>#26 ALERT - TOP TRADE</b>\n\n"
+                f"Coin: <b>{sig['symbol']}</b>\n"
+                f"Side: <b>{sig['side']}</b>\n"
+                f"Entry: <b>{sig['entry']}</b>\n"
+                f"Stop Loss: <b>{sig['sl']:.4f}</b>\n"
+                f"TP1 (1.5x): <b>{sig['tp1']:.4f}</b>\n"
+                f"TP2 (3x): <b>{sig['tp2']:.4f}</b>\n\n"
+                f"Funding: {sig['funding']}\n"
+                f"Volume: {sig['vol_x']}x Spike\n"
+                f"24h Volume: ${sig['vol_24h']/1000000:.1f}M\n\n"
+                f"Risk: Capital ka 2% se zyada mat lagana!"
+            )
+            send_telegram(msg)
+            print(msg)
+            state["trades_today"] += 1
+            state["traded_coins"].append(sig['symbol'])
+            save_state(state)
 
-        if vol_cond:
-            clean_sym = sym.replace("-USDT-SWAP", "USDT")
-            
-            if short_cond:
-                msg = f"🚨 *RULE #19: HIGH SWEEP (SHORT)* 🚨\n\n*Coin:* {clean_sym}\n*Price:* {close}\n*Volume:* {vol/sma_vol:.1f}x Average\n*Trend:* Below EMA 200\n*Wick High:* {high}\n\n_Check chart for entry!_"
-                send_telegram(msg)
-                print(f"✅ Alert: {clean_sym} (SHORT)")
-                state[sym] = current_time
-                alerts_found += 1
-                time.sleep(1) 
-                
-            elif long_cond:
-                msg = f"🚨 *RULE #19: LOW SWEEP (LONG)* 🚨\n\n*Coin:* {clean_sym}\n*Price:* {close}\n*Volume:* {vol/sma_vol:.1f}x Average\n*Trend:* Above EMA 200\n*Wick Low:* {low}\n\n_Check chart for entry!_"
-                send_telegram(msg)
-                print(f"✅ Alert: {clean_sym} (LONG)")
-                state[sym] = current_time
-                alerts_found += 1
-                time.sleep(1)
-
-        time.sleep(0.2)
-
-    save_state(state)
-    print(f"✅ Scan complete. Total alerts: {alerts_found}")
+        print(f"Round khatam. Signals: {len(signals)} | Top 3 bheje: {len(top_signals)} | Aaj ki trade: {state['trades_today']}")
+        time.sleep(900)  # 15 minute wait
 
 if __name__ == "__main__":
-    send_telegram("✅ GitHub Bot Started: Scanning Top 300 Coins on OKX (Rule #19)...")
-    scan_market()
+    main()
