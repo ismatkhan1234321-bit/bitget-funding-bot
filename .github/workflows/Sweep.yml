@@ -2,10 +2,9 @@ name: Rule 26 Sweep Bot - Strong
 
 on:
   schedule:
-    - cron: '*/15 * * * *'  # Har 15 minute me chalega
-  workflow_dispatch:  # Manual run ke liye
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
 
-# State file save karne ke liye write permission zaroori hai
 permissions:
   contents: write
 
@@ -29,11 +28,10 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python sweep_bot.py
 
-      # YE NAYA STEP HAI - Iske baghair 3 trade wala rule kaam nahi karega
       - name: Save State File
         run: |
           git config --global user.name "sweep-bot"
           git config --global user.email "bot@example.com"
           git add sweep_state.json || true
-          git commit -m "Update state - 3 trade count" || echo "Koi change nahi"
+          git commit -m "Update state" || echo "Koi change nahi"
           git push || echo "Push fail"
